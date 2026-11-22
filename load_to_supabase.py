@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import logging
 import math
 import os
@@ -262,6 +263,17 @@ class _Retryable(Exception):
     """The database is busy or unreachable; worth waiting and trying again."""
 
 
+class _MissingColumn(Exception):
+    """The table lacks a column the scraper sends (its migration hasn't been applied yet)."""
+
+    def __init__(self, column: str):
+        super().__init__(column)
+        self.column = column
+
+
+_MISSING_COLUMN = re.compile(r"Could not find the '([^']+)' column")
+
+
 def _post(session: requests.Session, url: str, params: dict, headers: dict, batch: list[dict]) -> None:
     try:
         resp = session.post(url, params=params, headers=headers, timeout=WRITE_TIMEOUT,
@@ -270,6 +282,10 @@ def _post(session: requests.Session, url: str, params: dict, headers: dict, batc
         raise _Retryable(f"{type(exc).__name__}: {exc}") from exc
     if resp.status_code in RETRY_STATUSES:
         raise _Retryable(f"HTTP {resp.status_code}: {resp.text[:160]!r}")
+    if resp.status_code == 400 and "PGRST204" in resp.text:
+        m = _MISSING_COLUMN.search(resp.text)
+        if m:
+            raise _MissingColumn(m.group(1))
     if resp.status_code >= 300:
         hint = ""
         if resp.status_code == 404 or "PGRST205" in resp.text or "does not exist" in resp.text:
@@ -294,6 +310,15 @@ def upsert(session: requests.Session, base_url: str, api_key: str, table: str, r
         batch = queue.pop(0)
         try:
             _post(session, url, params, headers, batch)
+        except _MissingColumn as exc:
+            if exc.column in key_cols:
+                raise LoadError(f"the table has no key column {exc.column!r}; apply the migrations") from exc
+            log.warning("%s: the database table has no column %r yet, so it is left out of this load. "
+                        "Apply the latest migration (see README) to store it.", table, exc.column)
+            for row in (r for b in [batch, *queue] for r in b):
+                row.pop(exc.column, None)
+            queue.insert(0, batch)
+            continue
         except _Retryable as exc:
             if attempts >= len(RETRY_WAITS):
                 raise LoadError(f"database still not responding after {attempts} retries "

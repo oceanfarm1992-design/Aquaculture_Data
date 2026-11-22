@@ -152,6 +152,9 @@ class SourceConfig:
     retry_on_429: bool = True  # let the HTTP layer retry 429s at once; False for strict APIs
     rate_limit_wait: float = 30.0  # after a 429 that retries didn't fix: wait, then try again
     rate_limit_retries: int = 2
+    rate_limit_statuses: tuple[int, ...] = (429,)  # answers that mean "busy, come back later"
+    read_timeout: float = 30.0  # seconds to wait for a response
+    allow_empty: bool = False  # True: a run that finds nothing new is fine (e.g. news)
     # Query-parameter names used by the paginators
     page_param: str = "page"
     size_param: str = "per_page"
@@ -407,7 +410,8 @@ def build_source(args: argparse.Namespace) -> SourceConfig:
         cfg = SourceConfig(
             name=f"World Bank WDI {indicator} (FAO data)",
             url=f"https://api.worldbank.org/v2/country/{countries}/indicator/{indicator}",
-            pagination="page", page_size=1000, records_path="[1]", pages_path="[0].pages",
+            # 500 rows per page and a long timeout: "all countries" pages are slow to build
+            pagination="page", page_size=500, read_timeout=120.0, records_path="[1]", pages_path="[0].pages",
             total_path="[0].total", missing_records_is_empty=True, params=params,
             field_map=WORLDBANK_FIELDS, table="production_by_country", drop_if_empty="value",
             reference_url=f"https://data.worldbank.org/indicator/{indicator.split(';')[0]}")
@@ -448,6 +452,9 @@ def build_source(args: argparse.Namespace) -> SourceConfig:
                   "filter": f"from_publication_date:{since}", "sort": "publication_date:desc"}
         if args.contact and "@" in args.contact:
             params["mailto"] = args.contact  # OpenAlex's "polite pool" for identified clients
+        if os.environ.get("OPENALEX_API_KEY"):
+            # optional free key: its own daily budget instead of one shared by the whole network
+            params["api_key"] = os.environ["OPENALEX_API_KEY"]
         # Page numbers, not cursors: cursor paging past page 1 needs an API key, while
         # page=N works without one for the first 10,000 results
         cfg = SourceConfig(
@@ -455,6 +462,8 @@ def build_source(args: argparse.Namespace) -> SourceConfig:
             pagination="page", records_path="results", page_size=200, page_param="page",
             size_param="per-page", total_path="meta.count", missing_records_is_empty=True,
             params=params, field_map=OPENALEX_FIELDS, id_field="id",
+            # "Search temporarily unavailable" (503) is a busy signal: wait rather than hammer
+            retry_on_429=False, rate_limit_statuses=(429, 503), rate_limit_wait=30.0, rate_limit_retries=3,
             table="research_publications", reference_url="https://openalex.org/",
             record_url=lambda r: r.get("doi") or r.get("id"))
     elif s == "gdelt":
@@ -464,7 +473,7 @@ def build_source(args: argparse.Namespace) -> SourceConfig:
             pagination="none", records_path="articles", missing_records_is_empty=True,
             params={"query": query, "mode": "artlist", "format": "json", "maxrecords": "250",
                     "timespan": args.timespan, "sort": "DateDesc"},
-            field_map=GDELT_FIELDS, id_field="url", table="news_articles",
+            field_map=GDELT_FIELDS, id_field="url", table="news_articles", allow_empty=True,
             # max 1 request / 5 s, and shared CI addresses often hit the limit: wait longer
             retry_on_429=False, rate_limit_wait=30.0, rate_limit_retries=4,
             reference_url="https://www.gdeltproject.org/", record_url=lambda r: r.get("url"))
@@ -671,14 +680,18 @@ def jsonstat_to_records(body: Any) -> list[dict] | None:
 # --------------------------------------------------------------------------------------
 # HTTP
 # --------------------------------------------------------------------------------------
-def create_session(user_agent: str, retry_on_429: bool = True) -> requests.Session:
+def create_session(user_agent: str, retry_on_429: bool = True,
+                   rate_limit_statuses: tuple[int, ...] = (429,)) -> requests.Session:
     retries = Retry(
         total=5,
         connect=3,
         read=3,
         backoff_factor=1.5,          # waits about 0s, 3s, 6s, 12s, 24s between attempts
         backoff_jitter=0.5,
-        status_forcelist=RETRY_STATUSES if retry_on_429 else tuple(c for c in RETRY_STATUSES if c != 429),
+        # retry_on_429=False: no instant retries on the source's "come back later" answers;
+        # the scraper waits properly between tries instead (_fetch_with_rate_limit)
+        status_forcelist=RETRY_STATUSES if retry_on_429 else tuple(
+            c for c in RETRY_STATUSES if c not in rate_limit_statuses),
         # POST is included because the POST APIs used here are read-only queries
         allowed_methods=frozenset({"GET", "HEAD", "POST"}),
         respect_retry_after_header=True,  # honour 429/503 Retry-After from the server
@@ -713,9 +726,23 @@ def robots_allows(session: requests.Session, url: str, user_agent: str) -> bool:
 
 
 class FetchError(Exception):
-    def __init__(self, message: str, status: int | None = None):
+    def __init__(self, message: str, status: int | None = None, stop: bool = False):
         super().__init__(message)
         self.status = status
+        self.stop = stop  # True: asking again won't help today (e.g. a daily quota is used up)
+
+
+# Query parameters never written to source_url or the log: keys and the contact email
+PRIVATE_PARAMS = {"api_key", "apikey", "key", "token", "access_token", "mailto", "email"}
+_PRIVATE_PARAM = re.compile(r"([?&](?:%s)=)[^&#\s'\"]*" % "|".join(sorted(PRIVATE_PARAMS)), re.IGNORECASE)
+
+
+def redact_url(text: str) -> str:
+    """Hide private query parameters in a URL (or in a message that contains URLs)."""
+    return _PRIVATE_PARAM.sub(r"\1(hidden)", text) if text else text
+
+
+QUOTA_MARKERS = ("daily budget", "quota exceeded", "daily limit")
 
 
 def fetch_json(session: requests.Session, url: str, params: dict, *, method: str = "GET",
@@ -725,19 +752,24 @@ def fetch_json(session: requests.Session, url: str, params: dict, *, method: str
     try:
         resp = session.request(method, url, params=params, json=json_body, timeout=timeout)
     except requests.exceptions.RetryError as exc:
-        raise FetchError(f"gave up after retries: {exc}") from exc
+        raise FetchError(redact_url(f"gave up after retries: {exc}")) from exc
     except requests.RequestException as exc:
-        raise FetchError(f"network error: {exc}") from exc
+        raise FetchError(redact_url(f"network error: {exc}")) from exc
 
+    final_url = redact_url(resp.url)
+    over_quota = any(m in resp.text[:2000].lower() for m in QUOTA_MARKERS)
     if resp.status_code >= 400:
-        raise FetchError(f"HTTP {resp.status_code} from {resp.url}: {resp.text[:200]!r}",
-                         status=resp.status_code)
+        raise FetchError(f"HTTP {resp.status_code} from {final_url}: {resp.text[:200]!r}",
+                         status=resp.status_code, stop=over_quota)
     if resp.status_code == 204 or not resp.content.strip():
-        return None, resp.url  # "no content", e.g. WoRMS when a name has no match
+        return None, final_url  # "no content", e.g. WoRMS when a name has no match
     try:
         body = resp.json()
     except ValueError as exc:
         ctype = resp.headers.get("Content-Type", "?")
+        if over_quota:
+            raise FetchError(f"the free daily quota for this network is used up: {resp.text[:200]!r}",
+                             stop=True) from exc
         raise FetchError(f"response was not valid JSON (Content-Type: {ctype}): "
                          f"{resp.text[:200]!r}") from exc
     # Some APIs report errors inside an HTTP 200 body
@@ -749,7 +781,7 @@ def fetch_json(session: requests.Session, url: str, params: dict, *, method: str
     if (isinstance(body, list) and len(body) == 1 and isinstance(body[0], dict)
             and "message" in body[0]):  # World Bank
         raise FetchError(f"API error: {body[0]['message']}")
-    return body, resp.url
+    return body, final_url
 
 
 # --------------------------------------------------------------------------------------
@@ -984,15 +1016,17 @@ def polite_sleep(delay: float) -> None:
 
 
 def _fetch_with_rate_limit(session, cfg: SourceConfig, url: str, params: dict) -> tuple[Any, str]:
-    """fetch_json, but when the API still says 429 (too many requests), wait and try again."""
+    """fetch_json, but when the API says "busy, come back later" (429, or another status in
+    cfg.rate_limit_statuses), wait and try again."""
     for attempt in range(cfg.rate_limit_retries + 1):
         try:
-            return fetch_json(session, url, params, method=cfg.method, json_body=cfg.json_body)
+            return fetch_json(session, url, params, method=cfg.method, json_body=cfg.json_body,
+                              timeout=(DEFAULT_TIMEOUT[0], cfg.read_timeout))
         except FetchError as exc:
-            if exc.status != 429 or attempt == cfg.rate_limit_retries:
+            if exc.stop or exc.status not in cfg.rate_limit_statuses or attempt == cfg.rate_limit_retries:
                 raise
             wait = cfg.rate_limit_wait * (attempt + 1)
-            log.warning("Rate limited (HTTP 429); waiting %.0fs before trying again.", wait)
+            log.warning("Source busy (HTTP %s); waiting %.0fs before trying again.", exc.status, wait)
             time.sleep(wait)
     raise AssertionError("unreachable")
 
@@ -1075,6 +1109,10 @@ def scrape(cfg: SourceConfig, session: requests.Session, *, max_pages: int,
                 result.pages_failed += 1
                 consecutive_failures += 1
                 log.error("%s failed: %s", label.capitalize(), exc)
+                if exc.stop:
+                    log.error("Stopping this source for today; the %d records already fetched are kept.",
+                              len(result.records))
+                    break
                 if not pager.can_skip_failed_page:
                     log.error("This pagination type cannot skip a failed page; stopping.")
                     break
@@ -1313,7 +1351,8 @@ def main(argv: list[str] | None = None) -> int:
     user_agent = (f"AquacultureDataBot/{__version__} (research data collection; "
                   f"contact: {args.contact or 'not provided'}) python-requests/{requests.__version__}")
 
-    session = create_session(user_agent, retry_on_429=cfg.retry_on_429)
+    session = create_session(user_agent, retry_on_429=cfg.retry_on_429,
+                             rate_limit_statuses=cfg.rate_limit_statuses)
     if not args.ignore_robots and not robots_allows(session, cfg.url.split("{", 1)[0], user_agent):
         log.error("robots.txt disallows %s for this bot. Stopping (use --ignore-robots only "
                   "if the data owner has given you permission).", cfg.url)
@@ -1323,6 +1362,9 @@ def main(argv: list[str] | None = None) -> int:
     result = scrape(cfg, session, max_pages=args.max_pages, delay=delay)
 
     if not result.records:
+        if cfg.allow_empty and not result.pages_failed and not result.interrupted:
+            log.warning("The source returned nothing this time (allowed for this source). Nothing written.")
+            return 0
         log.error("No records were collected (%d pages failed). Nothing written.", result.pages_failed)
         return 2
 

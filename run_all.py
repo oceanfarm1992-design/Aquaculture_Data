@@ -69,8 +69,21 @@ SPECIES_JOBS: dict[str, tuple[list[str], str]] = {
                          "Growth, length-weight, maturity, spawning, fecundity, ecology, range (FishBase)"),
 }
 
+# Daily refresh: only the fast-moving tables, over a short window. Rows already stored are
+# skipped by the loader; the weekly run's 35-day window catches papers indexed late.
+DAILY_JOBS: dict[str, tuple[list[str], str]] = {
+    "news_articles": JOBS["news_articles"],
+    "research_publications": (["--source", "openalex", "--since-days", "7", "--max-pages", "50"],
+                              "Scientific papers and datasets on aquaculture from the last 7 days (OpenAlex)"),
+}
+
 ALL_JOBS = {**JOBS, **SPECIES_JOBS}
-GROUPS = {"weekly": JOBS, "species": SPECIES_JOBS, "all": ALL_JOBS}
+GROUPS = {"weekly": JOBS, "daily": DAILY_JOBS, "species": SPECIES_JOBS, "all": ALL_JOBS}
+
+# Sources run by shared public services that often turn away requests from shared cloud
+# addresses (GDELT news, keyless OpenAlex). Their failures are reported as warnings and
+# don't fail the whole run; the next daily run tries again.
+BEST_EFFORT = {"news_articles", "research_publications"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -81,8 +94,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--only", nargs="+", choices=sorted(ALL_JOBS), metavar="TABLE",
                    help="build only these tables")
     p.add_argument("--group", choices=sorted(GROUPS), default="weekly",
-                   help="weekly: statistics, sites, research, news (default); species: per-species "
-                        "data; all: both")
+                   help="weekly: statistics, sites, research, news (default); daily: news and the "
+                        "last 7 days of research; species: per-species data; all: weekly + species")
     p.add_argument("--delay", type=float, default=1.5, help="seconds between requests")
     p.add_argument("--list", action="store_true", help="list the tables and exit")
     args = p.parse_args(argv)
@@ -92,7 +105,7 @@ def main(argv: list[str] | None = None) -> int:
     log = logging.getLogger("run_all")
 
     if args.list:
-        for group in ("weekly", "species"):
+        for group in ("weekly", "daily", "species"):
             print(f"[{group}]")
             for table, (_, desc) in GROUPS[group].items():
                 print(f"  {table:32s} {desc}")
@@ -103,8 +116,9 @@ def main(argv: list[str] | None = None) -> int:
         common += ["--contact", args.contact]
 
     results: dict[str, str] = {}
-    for table in args.only or GROUPS[args.group]:
-        job_args, desc = ALL_JOBS[table]
+    group = GROUPS[args.group]
+    for table in args.only or group:
+        job_args, desc = group.get(table) or ALL_JOBS[table]
         log.info("=== %s — %s ===", table, desc)
         started = time.monotonic()
         try:
@@ -115,13 +129,18 @@ def main(argv: list[str] | None = None) -> int:
         except Exception:
             log.exception("%s crashed", table)
             code = 2
-        results[table] = {0: "ok", 1: "partial (some pages failed)", 2: "failed"}.get(code, f"exit {code}")
-        results[table] += f", {time.monotonic() - started:.0f}s"
+        status = {0: "ok", 1: "partial (some pages failed)", 2: "failed"}.get(code, f"exit {code}")
+        if code and table in BEST_EFFORT:
+            status = f"unavailable this time ({status}; best effort, not counted as a failure)"
+            if os.environ.get("GITHUB_ACTIONS"):  # a yellow warning on the run page
+                print(f"::warning::{table}: source unavailable this time ({desc}); "
+                      f"the next run tries again.", flush=True)
+        results[table] = f"{status}, {time.monotonic() - started:.0f}s"
 
     log.info("=== Summary (output in %s/) ===", args.out_dir)
     for table, status in results.items():
         log.info("%-30s %s", table, status)
-    return 0 if all(s.startswith("ok") for s in results.values()) else 1
+    return 0 if all(s.startswith(("ok", "unavailable")) for s in results.values()) else 1
 
 
 if __name__ == "__main__":

@@ -51,6 +51,7 @@ def migration_tables() -> dict[str, tuple[list[str], list[str]]]:
 class MockSupabase(BaseHTTPRequestHandler):
     received: dict = {}       # table -> every row POSTed
     fail_next: list = []      # statuses to answer the next POSTs with (e.g. 503 = database busy)
+    missing_columns: dict = {}   # table -> columns the database doesn't have yet
     store: dict = {}          # table -> {key: row}, like the real table
     requests: list = []       # POSTs
     reads: list = []          # GETs
@@ -69,6 +70,11 @@ class MockSupabase(BaseHTTPRequestHandler):
         table = u.path.rsplit("/", 1)[-1]
         if table == "missing_table":
             return self._send(404, {"code": "PGRST205", "message": "Could not find the table"})
+        missing = MockSupabase.missing_columns.get(table, set()) & {c for r in body for c in r}
+        if missing:   # PostgREST's answer when a column doesn't exist
+            col = sorted(missing)[0]
+            return self._send(400, {"code": "PGRST204", "details": None, "hint": None,
+                                    "message": f"Could not find the '{col}' column of '{table}' in the schema cache"})
         if MockSupabase.fail_next:
             status = MockSupabase.fail_next.pop(0)
             return self._send(status, {"title": f"Error {status}", "message": "database busy"})
@@ -114,7 +120,7 @@ class LoaderTests(unittest.TestCase):
     def setUp(self):
         MockSupabase.received, MockSupabase.requests, MockSupabase.reads = {}, [], []
         MockSupabase.store, MockSupabase.no_hash_tables = {}, set()
-        MockSupabase.fail_next = []
+        MockSupabase.fail_next, MockSupabase.missing_columns = [], {}
         for name, value in (("RETRY_WAITS", (0, 0, 0)), ("BATCH_PAUSE", 0)):   # no real waiting in tests
             patcher = mock.patch.object(lts, name, value)
             patcher.start()
@@ -204,6 +210,25 @@ class LoaderTests(unittest.TestCase):
             code = lts.main(["--data-dir", str(self.data), "--only", "companies_norway"])
         self.assertEqual(code, 1)
         self.assertTrue(any("still not responding after 3 retries" in m for m in logs.output))
+
+    def test_columns_missing_from_the_database_are_left_out(self):
+        self.write("companies_norway", self.companies(1))
+        MockSupabase.no_hash_tables = {"companies_norway"}
+        MockSupabase.missing_columns = {"companies_norway": {"website", "reference_url"}}
+        with self.assertLogs("load_to_supabase", "WARNING") as logs:
+            code = lts.main(["--data-dir", str(self.data), "--only", "companies_norway"])
+        self.assertEqual(code, 0)
+        stored = MockSupabase.received["companies_norway"]
+        self.assertEqual(len(stored), 3)
+        self.assertFalse({"website", "reference_url"} & set(stored[0]))
+        self.assertEqual(sum("has no column" in m for m in logs.output), 2)   # one warning per column
+
+    def test_missing_key_column_fails_the_table(self):
+        self.write("companies_norway", self.companies(1))
+        MockSupabase.no_hash_tables = {"companies_norway"}
+        MockSupabase.missing_columns = {"companies_norway": {"org_number"}}
+        with self.assertLogs("load_to_supabase", "ERROR"):
+            self.assertEqual(lts.main(["--data-dir", str(self.data), "--only", "companies_norway"]), 1)
 
     def test_data_errors_are_not_retried(self):
         self.write("missing_table", [{"x": 1}])

@@ -52,13 +52,13 @@ jobs:
       - name: Build tables
         env:
           AQUA_SCRAPER_CONTACT: ${{ vars.SCRAPER_CONTACT }}
+          OPENALEX_API_KEY: ${{ secrets.OPENALEX_API_KEY }}   # optional, see README
           TABLES: ${{ inputs.tables }}
           SCHEDULE: ${{ github.event.schedule }}
         run: |
           if [ "$SCHEDULE" = "43 5 * * 0,2-6" ]; then
-            TABLES="news_articles research_publications"
-          fi
-          if [ "$SCHEDULE" = "29 2 1 * *" ] || [ "$TABLES" = "species" ]; then
+            python run_all.py --out-dir data --group daily
+          elif [ "$SCHEDULE" = "29 2 1 * *" ] || [ "$TABLES" = "species" ]; then
             python run_all.py --out-dir data --group species
           elif [ -n "$TABLES" ]; then
             python run_all.py --out-dir data --only $TABLES
@@ -80,6 +80,21 @@ jobs:
             echo "configured=false" >> "$GITHUB_OUTPUT"
             echo "::notice::Supabase not configured (needs secrets SUPABASE_URL and SUPABASE_SECRET_KEY); skipping the database load."
           fi
+
+      - name: Apply database migrations
+        # Optional: with the SUPABASE_DB_URL secret, new tables and columns reach the database
+        # automatically instead of being pasted into the SQL Editor by hand (see README).
+        id: migrate
+        if: ${{ !cancelled() && steps.supabase.outputs.configured == 'true' }}
+        env:
+          SUPABASE_DB_URL: ${{ secrets.SUPABASE_DB_URL }}
+        run: |
+          if [ -z "$SUPABASE_DB_URL" ]; then
+            echo "::notice::No SUPABASE_DB_URL secret: new migrations must be run by hand in the Supabase SQL Editor (see README)."
+            exit 0
+          fi
+          command -v psql >/dev/null || { sudo apt-get update -q && sudo apt-get install -y -q postgresql-client; }
+          ./apply_migrations.sh
 
       - name: Load into Supabase
         id: load

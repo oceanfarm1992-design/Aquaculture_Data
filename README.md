@@ -152,6 +152,7 @@ A run is marked failed if any table fails or is only partly collected; the files
 - **Data:** news and research refresh daily, species data monthly, and every other table weekly. FAO publishes a new release once a year; the scraper finds the newest one by itself.
 - **Libraries and actions:** `requirements.txt` pins exact versions, so every run uses a tested set. Each Tuesday, [Dependabot](.github/dependabot.yml) checks for new versions of the Python libraries and GitHub Actions and opens a pull request. The **Dependabot auto-merge** workflow tests it on Python 3.11 and 3.14 and merges it when the tests pass and Dependabot reports a minor or patch update. Major updates, and grouped updates that Dependabot can't classify, get a comment and wait for you.
 - **When something breaks:** if a source changes its format, that table's step fails and GitHub emails you about the failed scheduled run. Paste the log into a new session to get it fixed.
+- **Best-effort sources:** GDELT (news) and keyless OpenAlex (research) often turn away requests from GitHub's shared addresses. When they do, the run shows a yellow warning instead of failing, and the next daily run tries again. Daily runs look back 2 days for news and 7 days for research; the weekly run looks back 35 days for research, to catch papers indexed late.
 
 ## Storing data in Supabase
 
@@ -159,8 +160,10 @@ The weekly **Scrape data** workflow can also save every table into your Supabase
 
 **1. Create the tables.** The SQL is in [`supabase/migrations/`](supabase/migrations/); there is one file per change, applied in filename order. Either:
 
-- Link this repo in Supabase: Project → **Settings → Integrations → GitHub**, choose this repo, set the Supabase directory to `supabase`, and turn on **Deploy to production** for `main`. The Supabase GitHub app then applies the migration when it is merged into `main`.
+- **Automatically (recommended):** add the `SUPABASE_DB_URL` secret below. Every run then applies any new migration before loading, using [`apply_migrations.sh`](apply_migrations.sh), and records it in a `bot_migrations` table. Files you already ran by hand are safe to run again.
 - Or open the Supabase **SQL Editor**, then paste and run each migration file, oldest first. Each file is safe to run again.
+
+If a migration hasn't been applied yet, the loader leaves out the columns the database doesn't have (with a warning) and loads the rest.
 
 **2. Give GitHub Actions access.** In GitHub: Settings → Secrets and variables → Actions.
 
@@ -169,7 +172,10 @@ The weekly **Scrape data** workflow can also save every table into your Supabase
 | `SUPABASE_URL` | Variables (or Secrets) | `https://<project-ref>.supabase.co` (Supabase → Project Settings → Data API) |
 | `SUPABASE_SECRET_KEY` | **Secrets** | A `sb_secret_...` secret key (Supabase → Project Settings → API Keys). The legacy `service_role` key also works, under this name or `SUPABASE_SERVICE_ROLE_KEY` |
 
-This key can read and write the whole database, so keep it only in GitHub Secrets. Never commit it, and don't use the `anon` / publishable key, which can't write.
+| `SUPABASE_DB_URL` | **Secrets** (optional) | The database connection string, for applying migrations automatically. In Supabase: **Connect** → **Session pooler** → copy the URI and put your database password in place of `[YOUR-PASSWORD]`. Use the session pooler, not "Direct connection": GitHub's runners can't reach the direct address (IPv6 only) |
+| `OPENALEX_API_KEY` | **Secrets** (optional) | A free OpenAlex key (openalex.org/settings/api). Without it, research requests share one small daily budget with everyone on GitHub's network addresses, so they sometimes stop early |
+
+These secrets give full access to your database, so keep them only in GitHub Secrets. Never commit them, and don't use the `anon` / publishable key, which can't write. Keys and your contact email are never written into the data: they are hidden in every stored `source_url` and in the logs.
 
 **3. Run Scrape data.** The run now has a **Load into Supabase** step. Without the two settings, that step is skipped and everything else works as before.
 

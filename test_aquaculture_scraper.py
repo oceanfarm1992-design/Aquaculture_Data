@@ -237,6 +237,21 @@ class MockAPI(BaseHTTPRequestHandler):
             works = [openalex_work(i) for i in range(1, 4)][(page - 1) * size: page * size]
             return self._send(200, {"meta": {"count": 3}, "results": works})
 
+        if u.path == "/openalex-busy":  # "Search temporarily unavailable" once, then fine
+            if MockAPI.hits[u.path] == 1:
+                return self._send(503, {"error": "Search temporarily unavailable"})
+            return self._send(200, {"meta": {"count": 1}, "results": [openalex_work(1)]} if q["page"] == "1"
+                              else {"meta": {"count": 1}, "results": []})
+
+        if u.path == "/openalex-budget":  # the shared keyless daily budget runs out on page 2
+            if q["page"] == "1":
+                return self._send(200, {"meta": {"count": 9}, "results": [openalex_work(1), openalex_work(2)]})
+            return self._send_raw(200, b'{"meta": {"notice": "No API key, so this request shares one free daily '
+                                       b'budget ($0.10) with everyone on your network\'s IP address.', "application/json")
+
+        if u.path == "/gdelt-empty":
+            return self._send(200, {})
+
         if u.path == "/gdelt-limited":  # "one request every 5 seconds": refuses the first try
             if MockAPI.hits[u.path] == 1:
                 return self._send_raw(429, b"Please limit requests to one every 5 seconds", "text/plain")
@@ -549,6 +564,66 @@ class ScraperTests(unittest.TestCase):
         self.assertEqual(r["record_url"], "https://doi.org/10.1/1")
         self.assertIn("page=2", res.records[2]["source_url"])
         self.assertNotIn("cursor", res.records[2]["source_url"])
+        # the contact email is sent, but never stored in source_url (it is published in releases)
+        self.assertNotIn("me@example.org", res.records[0]["source_url"])
+        self.assertIn("mailto=(hidden)", res.records[0]["source_url"])
+
+    def test_private_params_are_hidden(self):
+        url = "https://api.example.org/x?search=salmon&api_key=SECRET&mailto=me%40example.org&page=2"
+        self.assertEqual(aq.redact_url(url),
+                         "https://api.example.org/x?search=salmon&api_key=(hidden)&mailto=(hidden)&page=2")
+        self.assertIn("(hidden)", aq.redact_url("HTTP 503 from https://h/x?token=abc: 'busy'"))
+
+    def test_openalex_key_is_optional_and_hidden(self):
+        with mock.patch.dict(os.environ, {"OPENALEX_API_KEY": "free-key-123"}):
+            cfg = self.preset("--source", "openalex", "--url", self.base + "/openalex", "--page-size", "2")
+        self.assertEqual(cfg.params["api_key"], "free-key-123")
+        res = self.run_scrape(cfg)
+        self.assertNotIn("free-key-123", res.records[0]["source_url"])
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertNotIn("api_key", self.preset("--source", "openalex").params)
+
+    def test_openalex_waits_when_search_is_busy(self):
+        cfg = self.preset("--source", "openalex", "--url", self.base + "/openalex-busy")
+        session = aq.create_session("TestBot/1.0", retry_on_429=False, rate_limit_statuses=cfg.rate_limit_statuses)
+        with mock.patch.object(aq.time, "sleep") as slept:
+            res = self.run_scrape(cfg, session=session)
+        self.assertEqual((res.pages_failed, len(res.records)), (0, 1))
+        slept.assert_called_once_with(30.0)
+
+    def test_quota_used_up_stops_and_keeps_what_was_fetched(self):
+        cfg = self.preset("--source", "openalex", "--url", self.base + "/openalex-budget", "--page-size", "2")
+        with mock.patch.object(aq.time, "sleep") as slept:
+            res = self.run_scrape(cfg)
+        self.assertEqual(len(res.records), 2)                 # page 1 kept
+        self.assertEqual(res.pages_failed, 1)
+        self.assertEqual(MockAPI.hits["/openalex-budget"], 2)  # no pointless retries
+        slept.assert_not_called()
+
+    def test_empty_news_is_not_a_failure(self):
+        with tempfile.TemporaryDirectory() as out:
+            code = aq.main(["--source", "gdelt", "--url", self.base + "/gdelt-empty", "--delay", "1", "--out-dir", out])
+            self.assertEqual(code, 0)
+            self.assertFalse(list(Path(out).iterdir()))       # nothing written
+
+    def test_best_effort_sources_do_not_fail_the_run(self):
+        codes = {"news_articles": 2, "research_publications": 1}
+        def fake(argv):
+            return codes.get(argv[argv.index("--basename") + 1], 0)
+        with mock.patch.object(aq, "main", side_effect=fake):
+            self.assertEqual(run_all.main(["--group", "daily"]), 0)
+            self.assertEqual(run_all.main(["--only", "fao_aquaculture_production", "news_articles"]), 0)
+        codes["fao_aquaculture_production"] = 2              # a core table failing still fails the run
+        with mock.patch.object(aq, "main", side_effect=fake):
+            self.assertEqual(run_all.main(["--only", "fao_aquaculture_production"]), 1)
+
+    def test_daily_group_uses_a_short_research_window(self):
+        with mock.patch.object(aq, "main", return_value=0) as fake_main:
+            run_all.main(["--group", "daily"])
+        calls = {c.args[0][c.args[0].index("--basename") + 1]: c.args[0] for c in fake_main.call_args_list}
+        self.assertEqual(set(calls), {"news_articles", "research_publications"})
+        research = calls["research_publications"]
+        self.assertEqual(research[research.index("--since-days") + 1], "7")
 
     def test_gdelt_waits_out_rate_limit(self):
         cfg = self.preset("--source", "gdelt", "--url", self.base + "/gdelt-limited")
